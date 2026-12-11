@@ -424,6 +424,12 @@ p = subprocess.run(["docker", "compose", "exec", "-T", "api", "python3", "-c",
 uid = p.stdout.strip()
 if p.returncode != 0 or not uid.isdigit() or uid == "0":
     fail("api PID 1 must run as non-root, got uid=%r" % uid)
+# 非 root のアプリは自分のコード（/app）を書き換えられない
+p = subprocess.run(["docker", "compose", "exec", "-T", "api", "python3", "-c",
+                    "import os; print(','.join(f for f in ('/app', '/app/main.py') if os.access(f, os.W_OK)))"],
+                   capture_output=True, text=True, timeout=30)
+if p.returncode != 0 or p.stdout.strip():
+    fail("api user must not be able to write its code, writable=%r rc=%s" % (p.stdout.strip(), p.returncode))
 for path in ("/openapi.json", "/docs"):
     st, _ = call("GET", path)
     if st != 404:
@@ -431,7 +437,7 @@ for path in ("/openapi.json", "/docs"):
 st, _, headers = call("GET", "/api/me", token="tok_lab_staff_store1", want_headers=True)
 if st != 200 or {k.lower(): v for k, v in headers.items()}.get("cache-control") != "no-store":
     fail("/api/me should send Cache-Control: no-store")
-print("PASS [5]: api/db unpublished, gateway only on 127.0.0.1:%s, db only on internal network(s) %s without gateway, api uid=%s, OpenAPI/docs 404, no-store." % (PORT, sorted(db_nets), uid))
+print("PASS [5]: api/db unpublished, gateway only on 127.0.0.1:%s, db only on internal network(s) %s without gateway, api uid=%s (code read-only), OpenAPI/docs 404, no-store." % (PORT, sorted(db_nets), uid))
 PY
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"
