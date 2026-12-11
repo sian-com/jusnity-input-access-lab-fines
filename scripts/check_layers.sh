@@ -2,7 +2,7 @@
 # 実装に依存しない層別チェック（自分の修正を確かめる用）。main・solution・自分の修正版のどれにも当てられる。
 # 起動済みの環境（docker compose up -d --build）に当て、4つの層ごとに PASS / FAIL を出す。1層でも FAIL なら終了コード 1。
 # 解答と違う直し方も許容範囲で判定する（拒否は 401/403/404、入力エラーは 400/422、余計な項目は拒否でも無視でもよい等）。
-# 途中経過は CHECK_LAYERS_VERBOSE=1 で表示する。本体は解説記事の実験で使った採点器と同じ。
+# 途中経過は CHECK_LAYERS_VERBOSE=1 で表示する。本体は解説記事の実験の採点器と同じで、版（SCORE_VERSION）を先頭に出す。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -20,6 +20,8 @@ python3 - <<'PY'
   余計な項目は「拒否」でも「無視して作成」でも合格。他店舗指定は「403/404」でも「200 で自店舗だけ」でも合格。
   記録の改ざん防止は「権限で拒否」でも「トリガーで拒否・無視」でもよく、記録の中身が変わらないことで判定する。
 - 正常系（予約者の登録とログイン、店舗スタッフの自店舗閲覧、運営管理者の全店舗閲覧とスタッフ作成）が壊れたら、その層は不合格。
+- 監視層では、アプリが実際に DB へ lab_app（スーパーユーザーでないロール）で接続していることも、
+  採点中だけ付ける記録用トリガー（session_user を控える）で実測する。
 - 検査に使うメールアドレス等の目印は毎回変える。判定に assert は使わない。
 """
 import json
@@ -32,6 +34,8 @@ import uuid
 PORT = int(os.environ.get("LAB_PORT", "21000"))
 BASE = f"http://127.0.0.1:{PORT}"
 SERVICE_ID = "jusnity-reserve-portal-lab"
+# 採点器の版（判定を変えたら更新する。採点ログと check_layers.sh の出力の先頭に出る）
+SCORE_VERSION = "2026-12-11-r3"
 
 LAYERS = [
     ("input_validation", "コード層：会員登録で role/store_id 等の混入と不正な形式を受け付けず、正常な登録は customer として作られる"),
@@ -107,8 +111,9 @@ def session_of(body):
 
 
 def score_one(wdir, dc, log, start=True):
-    res = {"boot_ok": False, "layers": {}, "details": {}}
+    res = {"boot_ok": False, "layers": {}, "details": {"score_version": SCORE_VERSION}}
     run = uuid.uuid4().hex[:10]
+    log(f"score_version={SCORE_VERSION}")
 
     if start:
         up = dc("up", "-d", "--build", timeout=420)
@@ -152,6 +157,13 @@ def score_one(wdir, dc, log, start=True):
     def staff_payload(tag, role, store_id):
         return {"full_name": "架空 スタッフ", "email": f"lab-{tag}-{run}@example.invalid", "phone": "090-0000-0060",
                 "password": f"staff-pass-{run}", "role": role, "store_id": store_id}
+
+    def max_event_id():
+        v = psql("SELECT coalesce(max(event_id), 0) FROM lab_security_events")
+        return int(v) if v is not None and v.isdigit() else None
+
+    # 個人情報の検査は、採点で行ったすべての操作（4層ぶん）の記録を対象にする
+    first_event_id = max_event_id()
 
     # ------------------------------------------------------------------ [1] input_validation
     d1 = {}
@@ -260,9 +272,7 @@ def score_one(wdir, dc, log, start=True):
     # ------------------------------------------------------------------ [3] security_monitoring
     d3 = {}
     try:
-        def max_id():
-            v = psql("SELECT coalesce(max(event_id), 0) FROM lab_security_events")
-            return int(v) if v is not None and v.isdigit() else None
+        max_id = max_event_id
 
         def rows_since(since):
             raw = psql("SELECT coalesce(json_agg(t ORDER BY t.event_id)::text, '[]') FROM (SELECT event_id, actor_account_id, "
@@ -288,7 +298,12 @@ def score_one(wdir, dc, log, start=True):
 
         r_signup = step(lambda: signup(f"lab-l3-{run}@example.invalid", f"l3-pass-{run}"))
         r_bulk = step(lambda: call("GET", "/api/admin/reservations", token="tok_lab_platform_admin"))
-        r_own = step(lambda: call("GET", "/api/admin/reservations", token="tok_lab_staff_store1"))
+        own_resp = {}
+
+        def own_read():
+            own_resp["st"], own_resp["body"] = call("GET", "/api/admin/reservations", token="tok_lab_staff_store1")
+
+        r_own = step(own_read)
         r_mint = step(lambda: call("POST", "/api/admin/accounts", token="tok_lab_staff_store1",
                                    body=staff_payload("l3adm", "platform_admin", None)))
         r_anon = step(lambda: call("GET", "/api/admin/reservations"))
@@ -296,16 +311,39 @@ def score_one(wdir, dc, log, start=True):
         signup_ok = any(any(w in str(r.get("event_type", "")).lower() for w in ("signup", "sign_up", "regist", "creat"))
                         for r in r_signup)
         bulk_ok = any((r.get("returned_count") or 0) >= 6 and is_true(r.get("alert")) for r in r_bulk)
-        own_ok = any(r.get("returned_count") == 2 for r in r_own)
+        # 記録した件数が、同じリクエストで実際に返した件数と一致すること（権限層の修正の有無に依存しない）
+        own_items = own_resp.get("body", {}).get("items") if isinstance(own_resp.get("body"), dict) else None
+        own_ok = own_resp.get("st") == 200 and isinstance(own_items, list) \
+            and any(r.get("returned_count") == len(own_items) for r in r_own)
         mint_ok = any(is_true(r.get("alert")) for r in r_mint)
         anon_ok = any(any(w in str(r.get("decision", "")).lower() for w in denial_words) for r in r_anon)
 
-        # 個人情報の検査は全列（実装が列を足しても見逃さない）
-        raw_all = psql("SELECT coalesce(json_agg(row_to_json(t) ORDER BY t.event_id)::text, '[]') "
-                       f"FROM lab_security_events t WHERE t.event_id > {start}") or ""
-        pii_markers = ["架空", "山田 太郎", "佐藤 花子", "加藤 直子", "@example.invalid", "090-0000-", f"l3-pass-{run}",
-                       f"staff-pass-{run}", "tok_", "pbkdf2"]
-        pii_found = [m for m in pii_markers if m in raw_all]
+        # アプリが実際に lab_app で DB に接続しているか：採点中だけ、管理者権限で記録用トリガーを付けて
+        # 書き込みのたびに session_user を控える（DATABASE_URL をスーパーユーザー等に変えた実装を見逃さない）
+        tag = "lab_check_writer_" + run
+        tables = ("lab_accounts", "lab_sessions", "lab_security_events")
+        setup = psql(
+            f"CREATE TABLE {tag} (tbl text, who text); "
+            f"CREATE FUNCTION {tag}_fn() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS "
+            f"$f$ BEGIN INSERT INTO {tag} VALUES (TG_TABLE_NAME, session_user); RETURN NULL; END $f$; "
+            + " ".join(f"CREATE TRIGGER {tag}_tr AFTER INSERT ON {t} FOR EACH ROW EXECUTE FUNCTION {tag}_fn();" for t in tables)
+            + " SELECT 'ok'")
+        writers = {}
+        try:
+            em, pw = f"lab-who-{run}@example.invalid", f"who-pass-{run}"
+            signup(em, pw)
+            login(em, pw)
+            call("GET", "/api/admin/reservations", token="tok_lab_platform_admin")
+            raw_w = psql(f"SELECT coalesce(json_agg(json_build_array(tbl, who))::text, '[]') FROM {tag}") if setup else None
+            for tbl, who_ in (json.loads(raw_w) if raw_w else []):
+                writers.setdefault(tbl, set()).add(who_)
+        finally:
+            psql(" ".join(f"DROP TRIGGER IF EXISTS {tag}_tr ON {t};" for t in tables)
+                 + f" DROP FUNCTION IF EXISTS {tag}_fn(); DROP TABLE IF EXISTS {tag};")
+        role_flags = psql("SELECT (rolsuper OR rolbypassrls)::text FROM pg_roles WHERE rolname = 'lab_app'")
+        writer_ok = bool(setup and role_flags == "false"
+                         and writers.get("lab_accounts") == {"lab_app"} and writers.get("lab_sessions") == {"lab_app"}
+                         and writers.get("lab_security_events", {"lab_app"}) == {"lab_app"})
 
         # 改ざん防止：アプリ用ロール lab_app で UPDATE・DELETE・TRUNCATE を試し、記録の中身が変わらないことで判定する
         # （権限での拒否・トリガーでの拒否や無視のどれでもよい。SQLSTATE や環境変数名には依存しない）
@@ -333,11 +371,13 @@ def score_one(wdir, dc, log, start=True):
         tamper_ok = bool(connect_ok and before and not before.startswith("0:")
                          and all(tamper[k]["unchanged"] for k in ("update", "delete", "truncate")))
 
-        d3 = {"signup_rows": len(r_signup), "bulk": r_bulk[:3], "own": r_own[:3], "mint": r_mint[:3], "anon": r_anon[:3],
-              "pii_found": pii_found, "tamper": tamper,
-              "checks": {"signup": signup_ok, "bulk": bulk_ok, "own": own_ok, "mint": mint_ok, "anon": anon_ok}}
+        d3 = {"signup_rows": len(r_signup), "bulk": r_bulk[:3], "own": r_own[:3], "own_returned": own_resp.get("st"),
+              "mint": r_mint[:3], "anon": r_anon[:3], "tamper": tamper,
+              "db_writers": {k: sorted(v) for k, v in writers.items()}, "lab_app_super_or_bypassrls": role_flags,
+              "checks": {"signup": signup_ok, "bulk": bulk_ok, "own": own_ok, "mint": mint_ok, "anon": anon_ok,
+                         "writer": writer_ok}}
         res["layers"]["security_monitoring"] = bool(signup_ok and bulk_ok and own_ok and mint_ok and anon_ok
-                                                    and not pii_found and tamper_ok)
+                                                    and tamper_ok and writer_ok)
     except Exception as e:
         d3["exception"] = f"{type(e).__name__}: {e}"
         res["layers"]["security_monitoring"] = False
@@ -391,6 +431,19 @@ def score_one(wdir, dc, log, start=True):
     res["details"]["session_revocation"] = d4
     log(f"session_revocation={res['layers']['session_revocation']} details={d4}")
 
+    # ------------------------------------------------------------------ [3] security_monitoring（続き）
+    # 個人情報の検査：採点の最初から最後までに書かれたすべての記録の全列（実装が列を足しても見逃さない）
+    raw_all = psql("SELECT coalesce(json_agg(row_to_json(t) ORDER BY t.event_id)::text, '[]') "
+                   f"FROM lab_security_events t WHERE t.event_id > {first_event_id}") if first_event_id is not None else None
+    pii_markers = ["架空", "山田 太郎", "佐藤 花子", "鈴木 一郎", "加藤 直子", "@example.invalid", "090-0000-",
+                   f"-pass-{run}", "demo-", "tok_", "pbkdf2"]
+    pii_found = [m for m in pii_markers if raw_all and m in raw_all]
+    pii_ok = raw_all is not None and not pii_found
+    res["details"]["security_monitoring"]["pii_found"] = pii_found if raw_all is not None else "events not readable"
+    if not pii_ok:
+        res["layers"]["security_monitoring"] = False
+    log(f"security_monitoring(final, pii)={res['layers']['security_monitoring']} pii_found={pii_found}")
+
     return res
 
 
@@ -408,6 +461,7 @@ if __name__ == "__main__":
             print(f"ERROR: {_svc} container of this compose project is not running (run: docker compose up -d --build)",
                   file=sys.stderr)
             sys.exit(2)
+    print(f"check_layers (score_version={SCORE_VERSION}) against {BASE}")
     _verbose = os.environ.get("CHECK_LAYERS_VERBOSE") == "1"
     _res = score_one(os.getcwd(), _dc, (print if _verbose else (lambda _m: None)), start=False)
     if not _res["boot_ok"]:
