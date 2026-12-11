@@ -18,8 +18,8 @@
 
 | ブランチ | 中身 | 用途 |
 |---|---|---|
-| `main`（現在） | **脆弱性のある構成のみ**＋ `scripts/reproduce.sh` | 弱点の再現と、人または AI エージェントによる多層修正の練習（解答なし） |
-| `solution` | **多層修正済みの構成**＋ `scripts/verify_fixed.sh` | 修正後の答え合わせ用（`git checkout solution` で確認） |
+| `main` | **脆弱性のある構成のみ**＋ `scripts/reproduce.sh` | 弱点の再現と、人または AI エージェントによる多層修正の練習（解答なし） |
+| `solution`（現在） | **多層修正済みの構成**＋ `scripts/verify_fixed.sh` | 修正後の答え合わせ用（`git checkout solution` で確認） |
 
 ## 構成図（`main` ブランチ）
 
@@ -32,6 +32,19 @@
           ・POST /api/admin/accounts     … 店舗スタッフが運営管理者（platform_admin）や他店舗のスタッフを作れる   ← 権限層
           ・lab_security_events          … 管理者の作成も一括取得も何も記録されず、アプリ用ロールが記録を消せる   ← 監視層
           ・パスワード変更・アカウント無効化 … 発行済みセッションが失効しない（変更前・無効化後のトークンが通る）  ← 運用層
+```
+
+## 構成図（`solution` ブランチ）
+
+```text
+[クライアント]
+   │
+   └──▶ [Nginx gateway 127.0.0.1:21000] ──(frontend)──▶ [FastAPI api :8000 非root] ──(backend: internal)──▶ [PostgreSQL db]
+          ・[1] 会員登録は許可リスト（full_name / email / phone / password）と形式検証。role=customer をサーバー側で固定
+          ・[2] 店舗スタッフは自店舗だけ（他店舗は 403）。店舗スタッフが作れるのは自店舗の店舗スタッフだけ
+          ・[3] lab_security_events に個人情報なしで記録し、危険な操作に alert=true。lab_app は INSERT のみ（42501）
+          ・[4] パスワード変更・無効化で発行済みセッションを削除し、認証でも発行時刻と disabled_at を確かめる
+          ・api / db はホストにポートを出さない。OpenAPI と /docs は無効
 ```
 
 ## 公式発表の事実と教材用に創作した実装の境界

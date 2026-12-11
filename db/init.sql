@@ -79,7 +79,7 @@ INSERT INTO lab_sessions (account_id, token_sha256, issued_at) VALUES
     -- B：無効化（2026-01-12 06:00）より後に発行されたセッション
     (6, encode(sha256(convert_to('tok_lab_disabled_session_b', 'UTF8')), 'hex'), '2026-01-12 07:00+09');
 
--- セキュリティイベントの記録先（main ではアプリが何も書き込まない）
+-- セキュリティイベントの記録先（solution ではアプリが追記する。氏名・連絡先・パスワード・トークンは入れない）
 CREATE TABLE lab_security_events (
     event_id BIGSERIAL PRIMARY KEY,
     occurred_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -91,6 +91,17 @@ CREATE TABLE lab_security_events (
     alert BOOLEAN NOT NULL DEFAULT FALSE
 );
 
--- アプリ用ロールに全テーブルの全操作を許可している（記録の改ざん・削除も可能）
-GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA public TO lab_app;
-GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO lab_app;
+-- アプリ用ロールは必要な操作だけ。セキュリティイベントは追記（INSERT）のみで、閲覧・改ざん・削除はできない
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
+
+GRANT SELECT ON lab_stores TO lab_app;
+GRANT SELECT ON lab_accounts TO lab_app;
+GRANT INSERT (email, full_name, phone, role, store_id, password_hash, created_via) ON lab_accounts TO lab_app;
+GRANT UPDATE (password_hash, password_changed_at, disabled_at) ON lab_accounts TO lab_app;
+GRANT USAGE ON SEQUENCE lab_accounts_account_id_seq TO lab_app;
+GRANT SELECT ON lab_reservations TO lab_app;
+GRANT SELECT, INSERT, DELETE ON lab_sessions TO lab_app;
+GRANT USAGE ON SEQUENCE lab_sessions_session_id_seq TO lab_app;
+GRANT INSERT (actor_account_id, event_type, target_ref, decision, returned_count, alert) ON lab_security_events TO lab_app;
+GRANT USAGE ON SEQUENCE lab_security_events_event_id_seq TO lab_app;
