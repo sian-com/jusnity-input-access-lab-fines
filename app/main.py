@@ -214,9 +214,11 @@ async def signup(request: Request):
 async def login(request: Request):
     body = await read_json_object(request)
     if body is None:
+        record_event(None, "login", "input:invalid_json", "denied_invalid_input")
         return error(400, "invalid_json")
     email, password = body.get("email"), body.get("password")
     if not isinstance(email, str) or not isinstance(password, str) or len(email) > 254 or len(password) > 128:
+        record_event(None, "login", "input:invalid_input", "denied_invalid_input")
         return error(400, "invalid_input")
     with get_conn() as conn:
         acc = conn.execute(
@@ -247,17 +249,21 @@ def me(authorization: Optional[str] = Header(default=None)):
 @app.post("/api/me/password")
 async def change_password(request: Request, authorization: Optional[str] = Header(default=None)):
     body = await read_json_object(request)
-    if body is None:
-        return error(400, "invalid_json")
-    current, new = body.get("current_password"), body.get("new_password")
-    if not isinstance(current, str) or not isinstance(new, str):
-        return error(400, "invalid_input")
-    if not (10 <= len(new) <= 128) or new == current:
-        return error(422, "invalid_password")
     with get_conn() as conn:
         acc = authenticate(conn, authorization, "me_password")
         if acc is None:
             return error(401, "authentication_required")
+        actor = acc["account_id"]
+        if body is None:
+            record_event(actor, "password_change", f"account:{actor}", "denied_invalid_input")
+            return error(400, "invalid_json")
+        current, new = body.get("current_password"), body.get("new_password")
+        if not isinstance(current, str) or not isinstance(new, str):
+            record_event(actor, "password_change", f"account:{actor}", "denied_invalid_input")
+            return error(400, "invalid_input")
+        if not (10 <= len(new) <= 128) or new == current:
+            record_event(actor, "password_change", f"account:{actor}", "denied_invalid_password")
+            return error(422, "invalid_password")
         stored = conn.execute("SELECT password_hash FROM lab_accounts WHERE account_id = %s", (acc["account_id"],)).fetchone()
         if not verify_password(current, stored["password_hash"]):
             record_event(acc["account_id"], "password_change", f"account:{acc['account_id']}", "denied_invalid_credentials")
@@ -318,34 +324,40 @@ async def admin_create_account(request: Request, authorization: Optional[str] = 
             record_event(actor, "admin_account_create", "role:unknown", "denied_forbidden", alert=True)
             return error(403, "forbidden")
         if body is None:
+            record_event(actor, "admin_account_create", "input:invalid_json", "denied_invalid_input")
             return error(400, "invalid_json")
+        role, store_id = body.get("role"), body.get("store_id")
+        # 記録には入力をそのまま入れず、既知のロール・店舗番号だけを書く
+        safe_role = role if role in ("customer",) + STAFF_ROLES else "other"
+        safe_store = "none" if store_id is None else (str(store_id) if type(store_id) is int else "other")
+        target = f"role:{safe_role}:store:{safe_store}"
+        # 権限のあるアカウント（運営管理者）の作成要求は、形式の誤りで拒否するときも通知対象にする
+        privileged = role == "platform_admin"
+        # [2] 権限層：形式の検証より先に作成権限を判定する。店舗スタッフが作れるのは自店舗の店舗スタッフだけ
+        if acc["role"] == "store_staff" and (role != "store_staff" or type(store_id) is not int or store_id != acc["store_id"]):
+            record_event(actor, "admin_account_create", target, "denied_forbidden", alert=True)
+            return error(403, "forbidden")
         unexpected = [k for k in body if k not in ADMIN_CREATE_FIELDS]
         if unexpected:
             record_event(actor, "admin_account_create", f"fields:{safe_field_names(unexpected)}", "denied_unexpected_fields", alert=True)
             return error(422, "unexpected_fields")
         profile, problem = validate_profile(body)
         if profile is None:
-            record_event(actor, "admin_account_create", f"input:{problem}", "denied_invalid_input")
+            record_event(actor, "admin_account_create", f"input:{problem}", "denied_invalid_input", alert=privileged)
             return error(422, problem)
-        role, store_id = body.get("role"), body.get("store_id")
         if role not in STAFF_ROLES:
             record_event(actor, "admin_account_create", "input:invalid_role", "denied_invalid_input")
             return error(422, "invalid_role")
         if role == "store_staff":
-            if isinstance(store_id, bool) or not isinstance(store_id, int):
+            if type(store_id) is not int:
                 record_event(actor, "admin_account_create", "input:invalid_store_id", "denied_invalid_input")
                 return error(422, "invalid_store_id")
             if conn.execute("SELECT 1 FROM lab_stores WHERE store_id = %s", (store_id,)).fetchone() is None:
                 record_event(actor, "admin_account_create", "input:unknown_store", "denied_invalid_input")
                 return error(422, "invalid_store_id")
         elif store_id is not None:
-            record_event(actor, "admin_account_create", "input:invalid_store_id", "denied_invalid_input")
+            record_event(actor, "admin_account_create", "input:invalid_store_id", "denied_invalid_input", alert=privileged)
             return error(422, "invalid_store_id")
-        target = f"role:{role}:store:{store_id if store_id is not None else 'none'}"
-        # [2] 権限層：店舗スタッフが作れるのは自店舗の店舗スタッフだけ
-        if acc["role"] == "store_staff" and (role != "store_staff" or store_id != acc["store_id"]):
-            record_event(actor, "admin_account_create", target, "denied_forbidden", alert=True)
-            return error(403, "forbidden")
         account_id = insert_account(conn, profile, role, store_id, "admin_console")
     if account_id is None:
         record_event(actor, "admin_account_create", target, "denied_conflict", alert=True)
@@ -368,6 +380,7 @@ def admin_disable_account(account_id: int, authorization: Optional[str] = Header
             "UPDATE lab_accounts SET disabled_at = now() WHERE account_id = %s AND disabled_at IS NULL", (account_id,)
         )
         if cur.rowcount == 0:
+            record_event(acc["account_id"], "admin_account_disable", f"account:{account_id}", "denied_not_found")
             return error(404, "not_found")
         # [4] 運用層：無効化と同時に発行済みセッションを失効させる
         conn.execute("DELETE FROM lab_sessions WHERE account_id = %s", (account_id,))

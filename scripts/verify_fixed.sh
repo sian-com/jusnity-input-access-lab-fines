@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# solution（多層修正済みの構成）を層ごとに独立して検査する。
-# どの層の修正を1つ戻しても落ちるように、期待する HTTP 状態・応答本文・記録・SQLSTATE を1件ずつ厳密に確かめる。
+# solution（多層修正済みの構成）を層ごとに順に検査する（solution 専用。自分の修正版は scripts/check_layers.sh で確かめる）。
+# どの層の修正を1つ戻しても、その層の検査で落ちるように、期待する HTTP 状態・応答本文・記録・SQLSTATE を1件ずつ厳密に確かめる。
 # 正常系（予約者の登録とログイン、店舗スタッフの自店舗閲覧、運営管理者の全店舗閲覧とスタッフ作成）も確かめる。
 set -euo pipefail
 
@@ -280,8 +280,26 @@ step("admin creates staff", lambda: call("POST", "/api/admin/accounts", token="t
      [(1, "admin_account_create", "allowed", 0, True)])
 step("anonymous read", lambda: call("GET", "/api/admin/reservations"),
      [(None, "auth_rejected", "denied_unauthenticated", 0, False)])
-step("revoked session reuse", lambda: call("GET", "/api/admin/reservations", token="tok_lab_stale_session_a"),
-     [(5, "auth_rejected", "denied_revoked_session", 0, True)])
+step("staff mints admin with malformed input (authorization checked before format)",
+     lambda: expect("staff1 creates malformed admin", call("POST", "/api/admin/accounts", token="tok_lab_staff_store1",
+                    body=dict(staff_payload("l3adm2", "platform_admin", None), email="not-an-email")), 403, {"detail": "forbidden"}),
+     [(2, "admin_account_create", "denied_forbidden", 0, True)])
+step("admin requests malformed admin", lambda: expect("admin creates malformed admin", call(
+     "POST", "/api/admin/accounts", token="tok_lab_platform_admin", body=dict(staff_payload("l3adm3", "platform_admin", None), email="not-an-email")),
+     422, {"detail": "invalid_email"}),
+     [(1, "admin_account_create", "denied_invalid_input", 0, True)])
+step("admin create with non-object body", lambda: expect("admin create non-object", call(
+     "POST", "/api/admin/accounts", token="tok_lab_platform_admin", raw_body=b"[1]"), 400, {"detail": "invalid_json"}),
+     [(1, "admin_account_create", "denied_invalid_input", 0, False)])
+step("login with non-object body", lambda: expect("login non-object", call("POST", "/api/login", raw_body=b"[1]"), 400, {"detail": "invalid_json"}),
+     [(None, "login", "denied_invalid_input", 0, False)])
+step("password change with short password", lambda: expect("short new password", call(
+     "POST", "/api/me/password", token="tok_lab_staff_store1", body={"current_password": "demo-staff1-pass-01", "new_password": "short"}),
+     422, {"detail": "invalid_password"}),
+     [(2, "password_change", "denied_invalid_password", 0, False)])
+step("disable unknown account", lambda: expect("disable unknown", call(
+     "POST", "/api/admin/accounts/999999/disable", token="tok_lab_platform_admin"), 404, {"detail": "not_found"}),
+     [(1, "admin_account_disable", "denied_not_found", 0, False)])
 raw_all, _ = events_since(layer3_start)
 for secret in ["架空", "山田 太郎", "佐藤 花子", "加藤 直子", "@", "090-0000-", pw3, "staff-pass-" + RUN, "inject-pass-" + RUN, "tok_", "pbkdf2"]:
     if secret in raw_all:
@@ -314,11 +332,14 @@ except (ValueError, IndexError):
     fail("tamper probe failed: rc=%s %s" % (p.returncode, (p.stdout + p.stderr)[-300:]))
 if res != {"select": "42501", "update": "42501", "delete": "42501", "truncate": "42501"}:
     fail("app role should be denied (42501) on SELECT/UPDATE/DELETE/TRUNCATE of lab_security_events, got %r" % res)
-print("PASS [3]: 9 actions produced exactly the expected events (alerts on injection, bulk read, cross-store, privileged creation, revoked session); no PII; app role append-only (42501 x4).")
+print("PASS [3]: 14 actions produced exactly the expected events (alerts on injection, bulk read, cross-store, privileged creation incl. malformed requests; denials of bad input recorded); no PII; app role append-only (42501 x4).")
 
 # ---------------------------------------------------------------- [4]
 print("=== [4] Operations layer: password change / disable revoke sessions ===")
 auth_err = {"detail": "authentication_required"}
+step("revoked session reuse", lambda: expect("stale session A admin read (recorded)", call(
+     "GET", "/api/admin/reservations", token="tok_lab_stale_session_a"), 401, auth_err),
+     [(5, "auth_rejected", "denied_revoked_session", 0, True)])
 expect("stale session A /api/me", call("GET", "/api/me", token="tok_lab_stale_session_a"), 401, auth_err)
 expect("stale session A admin read", call("GET", "/api/admin/reservations", token="tok_lab_stale_session_a"), 401, auth_err)
 expect("disabled B /api/me", call("GET", "/api/me", token="tok_lab_disabled_session_b"), 401, auth_err)
@@ -349,10 +370,10 @@ expect("login after disable", call("POST", "/api/login", body={"email": email4, 
 expect("staff disable attempt", call("POST", "/api/admin/accounts/%d/disable" % acc1, token="tok_lab_staff_store1"), 403, {"detail": "forbidden"})
 expect("unrelated session still valid", call("GET", "/api/me", token="tok_lab_staff_store1"), 200)
 expect("customer from layer 1 still valid", call("GET", "/api/me", token=tok1), 200)
-print("PASS [4]: stale (A) and disabled (B) sessions -> 401, disabled login -> 401; password change and disable revoke all earlier sessions; other sessions intact.")
+print("PASS [4]: stale (A, recorded with alert) and disabled (B) sessions -> 401, disabled login -> 401; password change and disable revoke all earlier sessions; other sessions intact.")
 
 # ---------------------------------------------------------------- [5]
-print("=== [5] Related hardening: host bindings, non-root API, no OpenAPI, no-store ===")
+print("=== [5] Related hardening: host bindings, internal DB network, non-root API, no OpenAPI, no-store ===")
 
 
 def ports(svc):
@@ -372,6 +393,31 @@ gw = ports("gateway")
 binds = [b for v in gw.values() if v for b in v]
 if len(binds) != 1 or binds[0].get("HostIp") != "127.0.0.1" or binds[0].get("HostPort") != PORT:
     fail("gateway must publish only 127.0.0.1:%s, got %r" % (PORT, gw))
+# DB は内部ネットワーク（internal: true）だけにつながり、gateway とはネットワークを共有しない。api は DB に届く
+proj = json.loads(subprocess.run(["docker", "compose", "config", "--format", "json"], capture_output=True, text=True).stdout or "{}").get("name")
+if not proj:
+    fail("could not read compose project name")
+nets = subprocess.run(["docker", "network", "ls", "-q", "--filter", "label=com.docker.compose.project=" + proj],
+                      capture_output=True, text=True).stdout.split()
+members = {}
+for nid in nets:
+    out = subprocess.run(["docker", "network", "inspect", nid], capture_output=True, text=True)
+    if out.returncode != 0:
+        fail("docker network inspect failed for %s" % nid)
+    info = json.loads(out.stdout)[0]
+    svcs = {c.get("Name", "")[len(proj) + 1:].rsplit("-", 1)[0] for c in (info.get("Containers") or {}).values()
+            if c.get("Name", "").startswith(proj + "-")}
+    members[info["Name"]] = (info.get("Internal") is True, svcs)
+db_nets = {n: v for n, v in members.items() if "db" in v[1]}
+if not db_nets:
+    fail("db container is not attached to any network of this project: %r" % members)
+for n, (internal, svcs) in db_nets.items():
+    if not internal:
+        fail("db is attached to non-internal network %s" % n)
+    if "gateway" in svcs:
+        fail("gateway shares network %s with db" % n)
+if not any("api" in svcs for _, svcs in db_nets.values()):
+    fail("api cannot reach db (no shared network): %r" % members)
 p = subprocess.run(["docker", "compose", "exec", "-T", "api", "python3", "-c",
                     "print([l.split()[1] for l in open('/proc/1/status').read().splitlines() if l.startswith('Uid:')][0])"],
                    capture_output=True, text=True, timeout=30)
@@ -385,7 +431,7 @@ for path in ("/openapi.json", "/docs"):
 st, _, headers = call("GET", "/api/me", token="tok_lab_staff_store1", want_headers=True)
 if st != 200 or {k.lower(): v for k, v in headers.items()}.get("cache-control") != "no-store":
     fail("/api/me should send Cache-Control: no-store")
-print("PASS [5]: api/db unpublished, gateway only on 127.0.0.1:%s, api uid=%s, OpenAPI/docs 404, no-store." % (PORT, uid))
+print("PASS [5]: api/db unpublished, gateway only on 127.0.0.1:%s, db only on internal network(s) %s without gateway, api uid=%s, OpenAPI/docs 404, no-store." % (PORT, sorted(db_nets), uid))
 PY
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"
